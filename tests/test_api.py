@@ -98,11 +98,31 @@ class APITests(unittest.TestCase):
             {"pods": [{"id": "a"}], "pagination": {"hasNextPage": None, "nextCursor": None}},
             {"pods": [{"id": "a"}], "pagination": {"hasNextPage": "false", "nextCursor": None}},
             {"pods": [{"id": "a"}], "pagination": []},
+            {"pods": [], "pagination": {"hasNextPage": False, "nextCursor": "still-more"}},
+            {"pods": [], "pagination": {"hasNextPage": False, "nextCursor": ""}},
         ):
             with self.subTest(response=response):
                 api.request = lambda *_args, value=response: value
                 with self.assertRaises(RunpodAPIError):
                     api.list_pods()
+
+    def test_contradictory_terminal_page_does_not_prove_deletion(self):
+        api = RunpodAPI("secret")
+        api.request = lambda method, *_args: (
+            {} if method == "DELETE" else
+            {"pods": [], "pagination": {"hasNextPage": False, "nextCursor": "still-more"}})
+        self.assertFalse(api.delete_and_confirm("pod", attempts=3, sleeper=lambda _: None))
+
+    def test_documented_missing_pod_wordings_are_absence(self):
+        for detail in ("pod not found", "The requested Pod does not exist.",
+                       "  Pod  Not Found "):
+            with self.subTest(detail=detail):
+                def opener(_request, timeout, value=detail):
+                    raise http_error(404, {"title": "Not Found", "status": 404,
+                                           "detail": value})
+
+                with self.assertRaises(RunpodPodNotFound):
+                    RunpodAPI("secret", opener=opener).get_pod("example")
 
     def test_repeated_or_endless_cursor_fails_closed(self):
         api = RunpodAPI("secret")
@@ -148,7 +168,13 @@ class APITests(unittest.TestCase):
     def test_route_or_unexplained_404_is_not_pod_absence(self):
         for body in ({"title": "Not Found", "status": 404,
                       "detail": "The requested path was not found."},
-                     {"message": "Pod not found"}, "not json"):
+                     {"message": "Pod not found"}, "not json",
+                     {"title": "Not Found", "status": 404,
+                      "detail": "Route /v2/pods/example not found"},
+                     {"title": "Not Found", "status": 404,
+                      "detail": "Pod lookup failed: upstream route not found"},
+                     {"title": "Not Found", "status": 404,
+                      "detail": "Pod example does not exist on this route"}):
             with self.subTest(body=body):
                 def opener(_request, timeout, value=body):
                     if isinstance(value, str):

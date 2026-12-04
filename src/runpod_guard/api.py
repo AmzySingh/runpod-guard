@@ -18,6 +18,11 @@ STARTED_STATUSES = frozenset({"PROVISIONING", "STARTING", "RUNNING"})
 MAX_LIST_PAGES = 100
 
 
+# Runpod's documented 404 details for a missing Pod (v2 spec and migration guide),
+# compared after whitespace/case normalisation and without a trailing period.
+POD_NOT_FOUND_DETAILS = frozenset({"pod not found", "the requested pod does not exist"})
+
+
 class RunpodAPIError(RuntimeError):
     """A Runpod REST request failed."""
 
@@ -123,6 +128,10 @@ class RunpodAPI:
             has_next = pagination.get("hasNextPage")
             next_cursor = pagination.get("nextCursor")
             if has_next is False:
+                # A terminal page must not also advertise a cursor; contradictory
+                # metadata could hide Pods, so it is not proof of a complete list.
+                if next_cursor is not None:
+                    raise RunpodAPIError("Runpod GET /pods returned ambiguous pagination")
                 return pods
             if has_next is not True or not isinstance(next_cursor, str) or not next_cursor:
                 raise RunpodAPIError("Runpod GET /pods returned ambiguous pagination")
@@ -151,8 +160,10 @@ class RunpodAPI:
     def _is_pod_not_found(detail: str | None) -> bool:
         if not detail:
             return False
-        text = detail.lower()
-        return "pod" in text and ("not found" in text or "does not exist" in text)
+        # Exact known wordings only: a substring match would also accept route or
+        # upstream failures that merely mention a Pod path, and retire a live lease.
+        text = " ".join(detail.split()).casefold().rstrip(".")
+        return text in POD_NOT_FOUND_DETAILS
 
     def create_pod(self, body: dict[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/pods", body)
