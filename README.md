@@ -15,7 +15,9 @@ No single cleanup mechanism is trusted:
 1. The caller deletes the Pod in `finally` on success, failure, timeout, Ctrl-C and
    SIGTERM, then lists Pods to confirm the ID is absent.
 2. A detached watchdog on the Pod deletes its own Pod five minutes after the requested
-   deadline and keeps retrying until deletion succeeds.
+   deadline and keeps retrying until deletion succeeds. It calls
+   `DELETE /v2/pods/{id}` with the Pod-scoped `RUNPOD_API_KEY` that Runpod injects
+   into the container, with `runpodctl pod delete` as a second route.
    It survives a dead SSH connection or a dead caller host.
 3. A pending lease is written before creation. The systemd timer
    reaps expired leases every five minutes after a caller crash or reboot.
@@ -28,6 +30,24 @@ No single cleanup mechanism is trusted:
    volume and a stopped-Pod storage charge for a bounded period.
 7. The account API key stays on the caller. It is never placed in Pod environment
    variables. The on-Pod watchdog uses Runpod's injected Pod-scoped identity.
+
+### Runpod API
+
+runpod-guard uses Runpod's REST API v2 (`https://api.runpod.io/v2`); the v1 API at
+`rest.runpod.io` was retired on 2026-11-15. Every response is checked, and anything
+unexpected fails closed:
+
+- "The Pod is gone" means its ID is absent from a full `GET /v2/pods` listing. The
+  list is paginated, so every page is followed via `pagination.nextCursor`. A failed,
+  malformed, ambiguous or looping page fails the whole listing; a partial list is
+  never treated as proof of absence.
+- "The Pod is stopped" means two consecutive `GET /v2/pods/{id}` reads with
+  `status: EXITED`. v2 reports the actual state, so `PROVISIONING`, `STARTING`,
+  `RUNNING` and `ERROR` all count as not stopped.
+- Only a `GET /v2/pods/{id}` 404 whose error says the Pod was not found counts as
+  "Pod does not exist". Other 404s, such as an unknown route, are ordinary errors.
+- Start and stop use `POST /v2/pods/{id}/action`; deletion uses
+  `DELETE /v2/pods/{id}`.
 
 `kill -9`, sudden power loss and network partitions mean no client can make cleanup
 literally infallible. Hardened operation requires the scheduled reaper; the Pod
@@ -148,7 +168,8 @@ reaper while an earlier candidate was being tried, but only after a fresh lookup
 confirms that the provider no longer has that Pod.
 
 Pass `--retest-window-minutes` again to retain the Pod that ran the job. Retest jobs use
-a 20 GB Pod volume by default; adjust it with `--workspace-gb`. Runpod clears the
+a 20 GB persistent Pod volume (`mounts.persistent`) by default; adjust it with
+`--workspace-gb` (Runpod's minimum is 10 GB). Runpod clears the
 container disk when a Pod stops, so only `/workspace` persists. Every invocation gets
 a fresh checkout. For a retained or reused Pod, the checkout is
 `/workspace/runpod-guard-job` and the exported `RUNPOD_GUARD_CACHE` is
@@ -228,7 +249,12 @@ Include all build inputs yourself: no dependencies or marker files are added
 automatically. Without `--source-path`, the existing full archive behavior is unchanged.
 The Python API exposes the same option as `JobSpec(source_paths=("runtime", ...))`.
 
-Profiles are ordered availability fallbacks:
+Profiles are ordered availability fallbacks. Runpod's v2 API places one GPU type per
+create request, so runpod-guard tries each GPU in turn. It moves to the next GPU only
+when Runpod answers 400 (not placed, including no capacity) or 403 (pool not
+accessible), as Runpod documents. Any other failure, such as a network error, 5xx,
+402 or 409, stops allocation: that request might still have created a Pod, so the
+caller deletes any Pod with the job's unique name and the reaper keeps the lease:
 
 | Profile | Intended size | Default GPU choices |
 |---|---|---|
@@ -237,10 +263,12 @@ Profiles are ordered availability fallbacks:
 | `large` | 48 GB | A6000, A40, L40S |
 | `xlarge` | 80 GB | A100 PCIe, A100 SXM |
 
-Use repeated `--gpu` flags to replace a profile with exact Runpod GPU IDs.
-The default `--gpu-priority custom` asks Runpod to follow that list in order.
-Use `--gpu-priority availability` to let Runpod choose from the same compatible list
-based on current capacity. The choice is recorded in receipts and treated as part of
+Use repeated `--gpu` flags to replace a profile with exact Runpod GPU IDs
+(the `id` values from `GET /v2/catalog/gpus`).
+The default `--gpu-priority custom` tries that list in order.
+Use `--gpu-priority availability` to try the same list ordered by current stock from
+Runpod's GPU catalog (HIGH, MEDIUM, LOW, then unknown or none). If the catalog read
+fails, the listed order is used; the list itself is never widened. The choice is recorded in receipts and treated as part of
 the fresh allocation request. It does not affect or restrict an already-created
 retained Pod, so it can be changed when fresh fallback is enabled.
 
