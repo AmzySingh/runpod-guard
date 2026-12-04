@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "list":
         pods = runner.api.list_pods()
         print(json.dumps([{key: pod.get(key) for key in
-                           ("id", "name", "desiredStatus", "costPerHr", "machineId")}
+                           ("id", "name", "status", "cost", "dataCenterId")}
                           for pod in pods], indent=2))
         return 0
     if args.action == "reap":

@@ -16,6 +16,12 @@ from runpod_guard.runner import RetainedPodLeaseMissing, RetainedPodUnavailable,
 from runpod_guard.state import LeaseStore
 
 
+def runner_sleeps(sleep):
+    """Delays the runner chose. `patch("...time.sleep")` replaces the shared time
+    module's sleep, so subprocess's own sub-second wait polling is filtered out."""
+    return [call.args[0] for call in sleep.call_args_list if call.args[0] >= 1]
+
+
 class FakeAPI:
     def __init__(self):
         self.deleted = []
@@ -24,25 +30,34 @@ class FakeAPI:
         self.body = None
         self.identity = "fake-api"
         self.pods = {}
+        self.bodies = []
+        self.stock = {}
+        self.stock_reads = []
+
+    def gpu_availability(self, cloud):
+        self.stock_reads.append(cloud)
+        return dict(self.stock)
 
     def create_pod(self, body):
         self.body = body
-        pod = {"id": "pod-1", "name": body["name"], "costPerHr": "0.40",
-               "desiredStatus": "RUNNING", "env": dict(body["env"])}
+        self.bodies.append(body)
+        pod = {"id": "pod-1", "name": body["name"], "cost": 0.40,
+               "status": "RUNNING", "env": dict(body["env"])}
         self.pods[pod["id"]] = pod
         return pod
 
     def get_pod(self, pod_id):
-        return {**self.pods.get(pod_id, {}), "publicIp": "127.0.0.1",
-                "portMappings": {"22": 22}}
+        return {**self.pods.get(pod_id, {}), "id": pod_id,
+                "ssh": {"proxy": None, "direct": {"host": "127.0.0.1", "port": 22,
+                                                  "username": "root", "command": ""}}}
 
     def start_pod(self, pod_id):
         self.started.append(pod_id)
-        self.pods[pod_id]["desiredStatus"] = "RUNNING"
+        self.pods[pod_id]["status"] = "RUNNING"
 
     def stop_and_confirm(self, pod_id):
         self.stopped.append(pod_id)
-        self.pods[pod_id]["desiredStatus"] = "EXITED"
+        self.pods[pod_id]["status"] = "EXITED"
         return True
 
     def delete_and_confirm(self, pod_id):
@@ -80,10 +95,20 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue(result.job_started)
             self.assertIsNone(result.failure_stage)
             self.assertEqual(api.deleted, ["pod-1"])
-            self.assertEqual(api.body["volumeInGb"], 0)
-            self.assertEqual(api.body["gpuTypePriority"], "custom")
+            self.assertNotIn("mounts", api.body)
+            self.assertEqual({"id": "NVIDIA L4", "count": 1}, api.body["gpu"])
+            self.assertEqual(["22/tcp"], api.body["ports"])
+            self.assertEqual([], api.stock_reads)
             self.assertNotIn("RUNPOD_API_KEY", api.body["env"])
             self.assertIn("PUBLIC_KEY", api.body["env"])
+            # v1 fields are rejected by v2 with 422 and must never be sent.
+            for legacy in ("imageName", "gpuTypeIds", "gpuTypePriority", "cloudType",
+                           "gpuCount", "containerDiskInGb", "volumeInGb",
+                           "volumeMountPath", "supportPublicIp", "interruptible"):
+                self.assertNotIn(legacy, api.body)
+            self.assertIn("-X DELETE", scripts[0])
+            self.assertIn("https://api.runpod.io/v2/pods/$pod_id", scripts[0])
+            self.assertIn("/proc/1/environ", scripts[0])
             self.assertIn("runpodctl pod delete", scripts[0])
             self.assertIn("while true", scripts[0])
             self.assertIn("nvidia-smi -L", scripts[1])
@@ -93,9 +118,11 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn("RUNPOD_GUARD_CACHE=/workspace/runpod-guard-cache", scripts[2])
             self.assertNotIn("--filter", scripts[2])
 
-    def test_availability_gpu_priority_is_sent_to_runpod(self):
+    def test_availability_gpu_priority_orders_candidates_by_catalog_stock(self):
         with tempfile.TemporaryDirectory() as root:
             api = FakeAPI()
+            api.stock = {"NVIDIA L4": "LOW", "NVIDIA GeForce RTX 3090": "HIGH",
+                         "NVIDIA RTX A5000": "NONE"}
             runner = self.runner(root, api)
             with patch.object(runner, "_wait_for_address", return_value=("127.0.0.1", 22)), \
                  patch.object(runner, "_wait_for_ssh"), patch.object(runner, "_ssh", return_value=0):
@@ -104,7 +131,8 @@ class RunnerTests(unittest.TestCase):
                     gpu_priority="availability",
                 ))
             self.assertTrue(result.ok)
-            self.assertEqual("availability", api.body["gpuTypePriority"])
+            self.assertEqual(["SECURE"], api.stock_reads)
+            self.assertEqual("NVIDIA GeForce RTX 3090", api.body["gpu"]["id"])
             self.assertEqual("availability", result.requested["gpu_priority"])
 
     def test_completed_job_can_pause_for_bounded_retest_and_be_reused(self):
@@ -124,8 +152,8 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(first.terminated)
             self.assertIsNotNone(first.retest_expires_at)
             self.assertEqual(api.stopped, ["pod-1"])
-            self.assertEqual(api.body["volumeInGb"], 20)
-            self.assertEqual(api.body["volumeMountPath"], "/workspace")
+            self.assertEqual({"persistent": {"size": 20, "path": "/workspace"}},
+                             api.body["mounts"])
             self.assertIn("/workspace/runpod-guard-job", scripts[2])
             self.assertIn("RUNPOD_GUARD_CACHE=/workspace/runpod-guard-cache", scripts[2])
 
@@ -153,7 +181,7 @@ class RunnerTests(unittest.TestCase):
             expiry = datetime.fromisoformat(runner.extend_retest("pod-1", 1440))
             self.assertGreaterEqual((expiry - before).total_seconds(), 1439 * 60)
             self.assertEqual(api.started, [])
-            self.assertEqual(api.pods["pod-1"]["desiredStatus"], "EXITED")
+            self.assertEqual(api.pods["pod-1"]["status"], "EXITED")
             self.assertEqual(runner.leases.all()[0]["expires_at"], expiry.isoformat())
 
     def test_extend_refuses_running_or_unowned_pod_and_invalid_window(self):
@@ -166,10 +194,10 @@ class RunnerTests(unittest.TestCase):
                     repo="https://example/repo", ref="abc", command="pytest",
                     max_minutes=10, retest_window_minutes=15,
                 ))
-            api.pods["pod-1"]["desiredStatus"] = "RUNNING"
+            api.pods["pod-1"]["status"] = "RUNNING"
             with self.assertRaisesRegex(RuntimeError, "is not stopped"):
                 runner.extend_retest("pod-1", 60)
-            api.pods["pod-1"]["desiredStatus"] = "EXITED"
+            api.pods["pod-1"]["status"] = "EXITED"
             lease = runner.leases.all()[0]
             lease["api_identity"] = "someone-else"
             runner.leases.put("pod-1", {key: value for key, value in lease.items() if key != "_path"})
@@ -280,7 +308,7 @@ class RunnerTests(unittest.TestCase):
         class ChangingCostAPI(FakeAPI):
             def get_pod(self, pod_id):
                 pod = super().get_pod(pod_id)
-                pod["costPerHr"] = "0.80" if pod.get("desiredStatus") == "RUNNING" else "0.01"
+                pod["cost"] = "0.80" if pod.get("status") == "RUNNING" else "0.01"
                 return pod
 
         with tempfile.TemporaryDirectory() as root:
@@ -421,7 +449,7 @@ class RunnerTests(unittest.TestCase):
                     repo="https://example/repo", ref="def", command="pytest",
                     max_minutes=10, reuse_pod_id="pod-1",
                 ))
-            self.assertEqual(3, sleep.call_count)
+            self.assertEqual(3, len(runner_sleeps(sleep)))
             lease = runner.leases.all()[0]
             self.assertEqual(lease["state"], "paused-for-retest")
             self.assertEqual(lease["expires_at"], original_expiry)
@@ -458,7 +486,7 @@ class RunnerTests(unittest.TestCase):
                 ))
             self.assertTrue(result.ok)
             self.assertEqual(3, calls)
-            self.assertEqual([20, 20], [call.args[0] for call in sleep.call_args_list])
+            self.assertEqual([20, 20], runner_sleeps(sleep))
 
     def test_reuse_can_fall_back_to_fresh_only_after_retryable_start_attempts(self):
         with tempfile.TemporaryDirectory() as root:
@@ -476,8 +504,8 @@ class RunnerTests(unittest.TestCase):
 
             def fresh(body):
                 api.body = body
-                pod = {"id": "pod-2", "name": body["name"], "costPerHr": "0.40",
-                       "desiredStatus": "RUNNING", "env": dict(body["env"])}
+                pod = {"id": "pod-2", "name": body["name"], "cost": 0.40,
+                       "status": "RUNNING", "env": dict(body["env"])}
                 api.pods[pod["id"]] = pod
                 return pod
 
@@ -506,8 +534,8 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(9, encoded["fresh_fallback_max_minutes"])
             self.assertTrue(encoded["retained_pod_preserved_at_fallback"])
             self.assertEqual(["unavailable-preserved"], encoded["reuse_candidate_dispositions"])
-            self.assertEqual([20], [call.args[0] for call in sleep.call_args_list])
-            self.assertEqual("availability", api.body["gpuTypePriority"])
+            self.assertEqual([20], runner_sleeps(sleep))
+            self.assertEqual(["SECURE"], api.stock_reads)
             self.assertEqual("availability", result.requested["gpu_priority"])
             self.assertEqual(["pod-2"], api.deleted)
             retained = runner.leases.all()[0]
@@ -530,7 +558,7 @@ class RunnerTests(unittest.TestCase):
             def start(pod_id):
                 nonlocal calls
                 calls += 1
-                api.pods[pod_id]["desiredStatus"] = "RUNNING"
+                api.pods[pod_id]["status"] = "RUNNING"
                 raise RunpodAPIError("start response was lost")
 
             api.start_pod = start
@@ -543,7 +571,7 @@ class RunnerTests(unittest.TestCase):
                 ))
             self.assertTrue(result.ok)
             self.assertEqual(1, calls)
-            sleep.assert_not_called()
+            self.assertEqual([], runner_sleeps(sleep))
 
     def test_signal_during_reuse_retry_restores_stopped_lease(self):
         with tempfile.TemporaryDirectory() as root:
@@ -603,7 +631,7 @@ class RunnerTests(unittest.TestCase):
                     fallback_fresh_on_reuse_unavailable=True,
                 ))
             self.assertEqual(1, calls)
-            sleep.assert_not_called()
+            self.assertEqual([], runner_sleeps(sleep))
 
     def test_fresh_fallback_refuses_when_retained_cleanup_is_unconfirmed(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1050,7 +1078,7 @@ class RunnerTests(unittest.TestCase):
                  self.assertRaisesRegex(TimeoutError, "deadline reached"):
                 runner._start_retained_pod("pod-1", spec, remaining)
             self.assertEqual(1, calls)
-            sleep.assert_called_once_with(1)
+            self.assertEqual([1], runner_sleeps(sleep))
 
     def test_local_source_is_archived_uploaded_and_extracted(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1134,7 +1162,7 @@ class RunnerTests(unittest.TestCase):
                     self.assertTrue(result.ok)
                     self.assertTrue(result.paused)
                     self.assertEqual(transfer.call_count, 2)
-                    sleep.assert_called_once_with(5)
+                    self.assertEqual([5], runner_sleeps(sleep))
                     destinations = [call.args[0][-1] for call in transfer.call_args_list]
                     self.assertNotEqual(*destinations)
                     self.assertTrue(all(path.endswith(".part") for path in destinations))
@@ -1159,7 +1187,7 @@ class RunnerTests(unittest.TestCase):
                  self.assertRaisesRegex(RuntimeError, "could not upload") as caught:
                 runner.execute(JobSpec(repo=None, source_dir=Path(root), ref="abc", command="true"))
             self.assertEqual(transfer.call_count, 3)
-            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(len(runner_sleeps(sleep)), 2)
             self.assertEqual(ssh.call_count, 2)  # Watchdog and bootstrap only.
             self.assertFalse(caught.exception.job_result.job_started)
             self.assertEqual(caught.exception.job_result.failure_stage, "source_upload")
@@ -1227,7 +1255,7 @@ class RunnerTests(unittest.TestCase):
                      self.assertRaises(type(error)):
                     runner._upload_source("127.0.0.1", 22, Path(root) / "source.tar", 600)
                 transfer.assert_called_once()
-                sleep.assert_not_called()
+                self.assertEqual([], runner_sleeps(sleep))
 
     def test_over_budget_still_deletes(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1349,7 +1377,7 @@ class RunnerTests(unittest.TestCase):
     def test_nonfinite_provider_cost_fails_closed(self):
         with tempfile.TemporaryDirectory() as root:
             api = FakeAPI()
-            api.create_pod = lambda body: {"id": "pod-1", "costPerHr": "NaN"}
+            api.create_pod = lambda body: {"id": "pod-1", "cost": "NaN"}
             runner = self.runner(root, api)
             with self.assertRaises(RuntimeError):
                 runner.execute(JobSpec(repo="https://example/repo", ref="y", command="z",
@@ -1450,6 +1478,106 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(removed, [])
             self.assertEqual(api.deleted, [])
             self.assertEqual(runner.reap_failures, [])
+
+    def _fresh(self, runner, spec_kwargs=None):
+        with patch.object(runner, "_wait_for_address", return_value=("127.0.0.1", 22)), \
+             patch.object(runner, "_wait_for_ssh"), patch.object(runner, "_ssh", return_value=0):
+            return runner.execute(JobSpec(repo="https://example/repo", ref="abc",
+                                          command="true", **(spec_kwargs or {})))
+
+    def test_create_tries_next_gpu_only_after_documented_placement_rejection(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeAPI()
+            original = api.create_pod
+            tried = []
+
+            def create(body):
+                tried.append(body["gpu"]["id"])
+                if len(tried) == 1:
+                    raise RunpodAPIError("no capacity", 400)
+                if len(tried) == 2:
+                    raise RunpodAPIError("pool not accessible", 403)
+                return original(body)
+
+            api.create_pod = create
+            result = self._fresh(self.runner(root, api))
+            self.assertTrue(result.ok)
+            self.assertEqual(["NVIDIA L4", "NVIDIA RTX A5000", "NVIDIA GeForce RTX 3090"], tried)
+            self.assertEqual(["pod-1"], api.deleted)
+
+    def test_create_stops_on_ambiguous_error_and_cleans_up_by_name(self):
+        for error in (RunpodAPIError("network"), RunpodAPIError("server", 502),
+                      RunpodAPIError("balance", 402), RunpodAPIError("limit", 409),
+                      RunpodAPIError("bad body", 422)):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as root:
+                api = FakeAPI()
+                tried = []
+                listed = []
+
+                def create(body, value=error):
+                    tried.append(body["gpu"]["id"])
+                    # The POST may have succeeded before the response was lost.
+                    api.pods["ghost"] = {"id": "ghost", "name": body["name"]}
+                    raise value
+
+                api.create_pod = create
+                api.list_pods = lambda: listed.append(1) or list(api.pods.values())
+                runner = self.runner(root, api)
+                with self.assertRaises(RunpodAPIError):
+                    self._fresh(runner)
+                self.assertEqual(["NVIDIA L4"], tried)
+                self.assertEqual(["ghost"], api.deleted)
+                self.assertTrue(listed)
+
+    def test_pod_left_by_rejected_create_fails_allocation_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeAPI()
+            original = api.create_pod
+
+            def create(body):
+                if "ghost" not in api.pods:
+                    api.pods["ghost"] = {"id": "ghost", "name": body["name"]}
+                    raise RunpodAPIError("no capacity", 400)
+                return original(body)
+
+            api.create_pod = create
+            api.list_pods = lambda: list(api.pods.values())
+            with self.assertRaises(RunpodAPIError):
+                self._fresh(self.runner(root, api))
+            self.assertEqual(["ghost", "pod-1"], sorted(api.deleted))
+
+    def test_every_gpu_rejected_raises_last_rejection(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeAPI()
+            api.create_pod = lambda _body: (_ for _ in ()).throw(RunpodAPIError("full", 400))
+            with self.assertRaises(RunpodAPIError) as caught:
+                self._fresh(self.runner(root, api))
+            self.assertEqual(400, caught.exception.status_code)
+            self.assertEqual([], api.deleted)
+
+    def test_wait_for_address_reads_v2_direct_ssh_and_fails_on_error_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeAPI()
+            runner = self.runner(root, api)
+            states = iter([
+                {"id": "p", "status": "PROVISIONING", "ssh": {"proxy": None, "direct": None}},
+                {"id": "p", "status": "RUNNING", "ssh": {"proxy": None, "direct": None}},
+                {"id": "p", "status": "RUNNING",
+                 "ssh": {"direct": {"host": "203.0.113.5", "port": 40022}}},
+            ])
+            api.get_pod = lambda _pod_id: next(states)
+            with patch("runpod_guard.runner.time.sleep"):
+                self.assertEqual(("203.0.113.5", 40022), runner._wait_for_address("p", 60))
+            api.get_pod = lambda _pod_id: {"id": "p", "status": "ERROR", "ssh": None}
+            with self.assertRaises(RuntimeError):
+                runner._wait_for_address("p", 60)
+
+    def test_watchdog_script_is_valid_bash_and_keeps_key_off_argv(self):
+        script = RunpodRunner._watchdog_script("pod-1", 900)
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        self.assertIn("-K -", script)
+        self.assertNotIn("-H ", script)
+        self.assertIn("bash /tmp/runpod-guard-watchdog.sh 900", script)
 
 
 if __name__ == "__main__":

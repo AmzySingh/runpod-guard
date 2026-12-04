@@ -17,7 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from .api import RunpodAPI, RunpodAPIError, RunpodPodNotFound
+from .api import (API_BASE_URL, STARTED_STATUSES, STOPPED_STATUSES, RunpodAPI, RunpodAPIError,
+                  RunpodPodNotFound, pod_status)
 from .models import Artifact, JobResult, JobSpec
 from .state import LeaseStore
 
@@ -74,31 +75,70 @@ class RunpodRunner:
             raise RuntimeError(f"SSH public key does not match private key: {path}")
         return value
 
-    def _pod_body(self, spec: JobSpec, name: str, public_key: str | None = None) -> dict:
+    def _pod_body(self, spec: JobSpec, name: str, public_key: str | None = None,
+                  gpu: str | None = None) -> dict:
+        """Build a v2 create body. v2 places exactly one GPU type per request."""
         public_key = public_key or self._public_key()
         body = {
             "name": name,
-            "imageName": spec.image,
-            "gpuTypeIds": list(spec.selected_gpus),
-            "gpuTypePriority": spec.gpu_priority,
-            "cloudType": spec.cloud,
-            "gpuCount": 1,
-            "containerDiskInGb": spec.container_disk_gb,
-            "volumeInGb": spec.workspace_gb if spec.retest_window_minutes else 0,
+            "image": spec.image,
+            "gpu": {"id": gpu or spec.selected_gpus[0], "count": 1},
+            "cloud": spec.cloud,
+            "disk": spec.container_disk_gb,
+            # v2 has no default ports; 22/tcp is what publishes `ssh.direct`.
             "ports": ["22/tcp"],
-            "supportPublicIp": True,
-            "interruptible": False,
             # Supplying it explicitly makes SSH bootstrap independent of whether
             # account-level key injection races or differs across Pod APIs.
             "env": {**spec.env, "PUBLIC_KEY": public_key, "SSH_PUBLIC_KEY": public_key},
         }
+        # Without `mounts`, a v2 Pod has no persistent storage at all.
         if spec.retest_window_minutes:
-            body["volumeMountPath"] = "/workspace"
+            body["mounts"] = {"persistent": {"size": spec.workspace_gb, "path": "/workspace"}}
         return body
+
+    def _gpu_candidates(self, spec: JobSpec) -> list[str]:
+        candidates = list(spec.selected_gpus)
+        if spec.gpu_priority == "availability":
+            try:
+                stock = self.api.gpu_availability(spec.cloud)
+            except RunpodAPIError as error:
+                # Ordering only; it never widens the allowed GPU list.
+                self._log(f"GPU availability lookup failed; using listed order: {error}")
+                stock = {}
+            rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+            candidates.sort(key=lambda gpu: rank.get(stock.get(gpu, ""), 3))
+        return candidates
+
+    def _create_pod(self, spec: JobSpec, name: str, public_key: str) -> dict:
+        """Try each allowed GPU type in order; v2 has no server-side fallback list."""
+        rejected: RunpodAPIError | None = None
+        for gpu in self._gpu_candidates(spec):
+            try:
+                pod = self.api.create_pod(self._pod_body(spec, name, public_key, gpu))
+            except RunpodAPIError as error:
+                # Runpod documents 400 (not placed, including no capacity) and 403
+                # (pool not accessible) as "try the next candidate". Anything else,
+                # including network errors and 5xx, may have created a Pod: stop.
+                if error.status_code in {400, 403}:
+                    self._log(f"{gpu} was not placed ({error.status_code}); trying next GPU")
+                    rejected = error
+                    continue
+                raise
+            if rejected is not None and isinstance(pod, dict) and pod.get("id"):
+                # A rejected create is documented as placing nothing. Prove it: any
+                # other Pod carrying this unique name fails the whole allocation, and
+                # the caller's name-based cleanup then deletes every such Pod.
+                if any(candidate.get("name") == name and candidate["id"] != pod["id"]
+                       for candidate in self.api.list_pods()):
+                    raise RunpodAPIError("a rejected create left a Pod with the same name")
+            return pod
+        if rejected is None:
+            raise RunpodAPIError("no GPU type was requested")
+        raise rejected
 
     @staticmethod
     def _cost(pod: dict) -> float | None:
-        raw = pod.get("adjustedCostPerHr", pod.get("costPerHr"))
+        raw = pod.get("cost")
         try:
             value = float(raw)
             return value if math.isfinite(value) and value >= 0 else None
@@ -118,12 +158,16 @@ class RunpodRunner:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             pod = self.api.get_pod(pod_id)
-            mappings = pod.get("portMappings") or {}
-            ip = pod.get("publicIp")
-            port = mappings.get("22") or mappings.get(22)
-            status = pod.get("desiredStatus") or pod.get("status")
-            if status == "RUNNING" and ip and port:
-                return str(ip), int(port)
+            status = pod_status(pod)
+            if status in {"ERROR", "TERMINATED"}:
+                raise RuntimeError(f"Pod entered {status} before SSH was reachable")
+            ssh = pod.get("ssh") if isinstance(pod.get("ssh"), dict) else {}
+            direct = ssh.get("direct") if isinstance(ssh.get("direct"), dict) else {}
+            ip, port = direct.get("host"), direct.get("port")
+            if (status == "RUNNING" and isinstance(ip, str) and ip and
+                    isinstance(port, int) and not isinstance(port, bool) and
+                    0 < port < 65536):
+                return ip, port
             time.sleep(8)
         raise TimeoutError("Pod did not publish an SSH address within 15 minutes")
 
@@ -154,19 +198,50 @@ class RunpodRunner:
         raise TimeoutError("Pod published a port but SSH did not become ready")
 
     @staticmethod
-    def _watchdog_script(pod_id: str, seconds: int) -> str:
+    def _watchdog_delete_script(pod_id: str) -> str:
+        """Self-delete loop run on the Pod; its single argument is a delay in seconds."""
+        # The Pod-scoped key is read from the container's own environment (PID 1),
+        # which Runpod injects, so it does not depend on what an SSH session exports.
+        # It is passed to curl on stdin, never on the command line or in the log.
+        return f"""unset RUNPOD_API_URL RUNPOD_BASE_URL
+export PATH=/usr/local/bin:/usr/bin:/bin
+pod_id={shlex.quote(pod_id)}
+pod_key() {{
+  key=$(tr '\\0' '\\n' </proc/1/environ 2>/dev/null | sed -n 's/^RUNPOD_API_KEY=//p' | head -n 1)
+  printf '%s' "${{key:-${{RUNPOD_API_KEY:-}}}}"
+}}
+sleep "$1"
+while true; do
+  key=$(pod_key)
+  if [ -n "$key" ] && command -v curl >/dev/null; then
+    code=$(printf 'header = "Authorization: Bearer %s"\\n' "$key" |
+      timeout 30s curl -sS -o /dev/null -w '%{{http_code}}' -K - -X DELETE \\
+        -A runpod-guard-watchdog/0.1 "{API_BASE_URL}/pods/$pod_id" || true)
+    [ "$code" = 204 ] && exit 0
+    echo "v2 delete returned ${{code:-no response}}"
+  fi
+  if command -v runpodctl >/dev/null; then
+    timeout 30s runpodctl pod delete "$pod_id" && exit 0
+  fi
+  sleep 15
+done
+"""
+
+    @classmethod
+    def _watchdog_script(cls, pod_id: str, seconds: int) -> str:
         # It is intentionally detached from SSH. It survives a dead caller/VPS and
         # uses the Pod-scoped credentials that Runpod injects into every Pod.
-        command = ("unset RUNPOD_API_URL RUNPOD_BASE_URL; "
-                   "export PATH=/usr/local/bin:/usr/bin:/bin; "
-                   f"sleep {seconds}; while true; do "
-                   f"timeout 30s runpodctl pod delete {shlex.quote(pod_id)} && exit 0; "
-                   "sleep 15; done")
         return (
             "set -eu\n"
-            "command -v runpodctl >/dev/null\n"
             "command -v timeout >/dev/null\n"
-            f"nohup bash -c {shlex.quote(command)} "
+            "command -v curl >/dev/null\n"
+            "tr '\\0' '\\n' </proc/1/environ | grep -q '^RUNPOD_API_KEY=.' || "
+            "[ -n \"${RUNPOD_API_KEY:-}\" ]\n"
+            "cat >/tmp/runpod-guard-watchdog.sh <<'RUNPOD_GUARD_WATCHDOG'\n"
+            f"{cls._watchdog_delete_script(pod_id)}"
+            "RUNPOD_GUARD_WATCHDOG\n"
+            "chmod 700 /tmp/runpod-guard-watchdog.sh\n"
+            f"nohup bash /tmp/runpod-guard-watchdog.sh {int(seconds)} "
             ">/tmp/runpod-guard-watchdog.log 2>&1 </dev/null &\n"
             "echo $! >/tmp/runpod-guard-watchdog.pid\n"
             "kill -0 $!\n"
@@ -177,7 +252,7 @@ class RunpodRunner:
         return """set -eu
 command -v git
 command -v tar
-command -v runpodctl
+command -v curl
 command -v nvidia-smi
 nvidia-smi -L
 """
@@ -369,8 +444,8 @@ case "$candidate" in {job_root}/*) exit 0;; *) exit 1;; esac
             pod = self.api.get_pod(pod_id)
             if pod.get("name") != lease.get("name"):
                 raise RuntimeError("retained Pod name no longer matches its local lease")
-            status = pod.get("desiredStatus") or pod.get("status")
-            if status not in {"EXITED", "STOPPED"}:
+            status = pod_status(pod)
+            if status not in STOPPED_STATUSES:
                 raise RuntimeError("retained Pod is not stopped; refusing to extend its lease")
             expires = datetime.now(timezone.utc) + timedelta(minutes=minutes)
             renewed = {key: value for key, value in lease.items() if key != "_path"}
@@ -564,8 +639,7 @@ case "$candidate" in {job_root}/*) exit 0;; *) exit 1;; esac
                     if not status_error.retryable:
                         raise status_error from error
                 else:
-                    status = pod.get("desiredStatus") or pod.get("status")
-                    if status == "RUNNING":
+                    if pod_status(pod) in STARTED_STATUSES:
                         self._log("retained Pod start was confirmed after a failed response")
                         return
                 if not error.retryable:
@@ -609,8 +683,8 @@ case "$candidate" in {job_root}/*) exit 0;; *) exit 1;; esac
             name = str(retained_lease["name"])
             if pod.get("name") != name:
                 raise RuntimeError("retained Pod name no longer matches its local lease")
-            status = pod.get("desiredStatus") or pod.get("status")
-            if status not in {"EXITED", "STOPPED"}:
+            status = pod_status(pod)
+            if status not in STOPPED_STATUSES:
                 if not self.api.stop_and_confirm(spec.reuse_pod_id):
                     if self.api.delete_and_confirm(spec.reuse_pod_id):
                         self.leases.remove(spec.reuse_pod_id)
@@ -639,7 +713,7 @@ case "$candidate" in {job_root}/*) exit 0;; *) exit 1;; esac
                 "api_identity": self.api.identity, "state": "creating",
             })
             try:
-                pod = self.api.create_pod(self._pod_body(spec, name, public_key))
+                pod = self._create_pod(spec, name, public_key)
                 if not isinstance(pod, dict) or not pod.get("id"):
                     raise RunpodAPIError("Runpod create returned no Pod ID")
             except BaseException:
@@ -716,7 +790,7 @@ case "$candidate" in {job_root}/*) exit 0;; *) exit 1;; esac
             self._log("independent on-Pod watchdog armed")
             stage = "bootstrap"
             if self._ssh(ip, port, self._bootstrap_script(), min(60, remaining())) != 0:
-                raise RuntimeError("Pod is missing git, runpodctl, or a visible NVIDIA GPU")
+                raise RuntimeError("Pod is missing git, curl, or a visible NVIDIA GPU")
             if spec.source_dir is not None:
                 stage = "source_archive"
                 archive = self._source_archive(spec)
